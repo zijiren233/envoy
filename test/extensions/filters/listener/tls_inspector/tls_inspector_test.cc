@@ -33,6 +33,14 @@ namespace ListenerFilters {
 namespace TlsInspector {
 namespace {
 
+void convertClientHelloToTlcp(std::vector<uint8_t>& client_hello) {
+  ASSERT_GE(client_hello.size(), 11);
+  client_hello[1] = 0x01;
+  client_hello[2] = 0x01;
+  client_hello[9] = 0x01;
+  client_hello[10] = 0x01;
+}
+
 class TlsInspectorTest : public testing::TestWithParam<std::tuple<uint16_t, uint16_t>> {
 public:
   TlsInspectorTest()
@@ -169,6 +177,56 @@ TEST_P(TlsInspectorTest, AlpnRegistered) {
   EXPECT_EQ(client_hello.size(), bytes_processed[0]);
 }
 
+// Test that a TLCP ClientHello with an SNI value causes the correct name notification.
+TEST_P(TlsInspectorTest, TlcpSniRegistered) {
+  init();
+  const std::string servername("example.com");
+  std::vector<uint8_t> client_hello = Tls::Test::generateClientHello(
+      std::get<0>(GetParam()), std::get<1>(GetParam()), servername, "");
+  convertClientHelloToTlcp(client_hello);
+  mockSysCallForPeek(client_hello);
+  EXPECT_CALL(socket_, setRequestedServerName(Eq(servername)));
+  EXPECT_CALL(socket_, setRequestedApplicationProtocols(_)).Times(0);
+  EXPECT_CALL(socket_, setDetectedTransportProtocol(absl::string_view("tls")));
+  EXPECT_CALL(socket_, detectedTransportProtocol()).Times(::testing::AnyNumber());
+  file_event_callback_(Event::FileReadyType::Read);
+  auto state = filter_->onData(*buffer_);
+  EXPECT_EQ(Network::FilterStatus::Continue, state);
+  EXPECT_EQ(1, cfg_->stats().tls_found_.value());
+  EXPECT_EQ(1, cfg_->stats().sni_found_.value());
+  EXPECT_EQ(1, cfg_->stats().alpn_not_found_.value());
+  const std::vector<uint64_t> bytes_processed =
+      store_.histogramValues("tls_inspector.bytes_processed", false);
+  ASSERT_EQ(1, bytes_processed.size());
+  EXPECT_EQ(client_hello.size(), bytes_processed[0]);
+}
+
+// Test that a TLCP ClientHello with an ALPN value causes the correct protocol notification.
+TEST_P(TlsInspectorTest, TlcpAlpnRegistered) {
+  init();
+  const auto alpn_protos = std::vector<absl::string_view>{Http::Utility::AlpnNames::get().Http2,
+                                                          Http::Utility::AlpnNames::get().Http11};
+  std::vector<uint8_t> client_hello = Tls::Test::generateClientHello(
+      std::get<0>(GetParam()), std::get<1>(GetParam()), "", "\x02h2\x08http/1.1");
+  convertClientHelloToTlcp(client_hello);
+  mockSysCallForPeek(client_hello);
+  EXPECT_CALL(socket_, setRequestedServerName(_)).Times(0);
+  EXPECT_CALL(socket_, setRequestedApplicationProtocols(alpn_protos));
+  EXPECT_CALL(socket_, setDetectedTransportProtocol(absl::string_view("tls")));
+  EXPECT_CALL(socket_, detectedTransportProtocol()).Times(::testing::AnyNumber());
+  file_event_callback_(Event::FileReadyType::Read);
+  auto state = filter_->onData(*buffer_);
+
+  EXPECT_EQ(Network::FilterStatus::Continue, state);
+  EXPECT_EQ(1, cfg_->stats().tls_found_.value());
+  EXPECT_EQ(1, cfg_->stats().sni_not_found_.value());
+  EXPECT_EQ(1, cfg_->stats().alpn_found_.value());
+  const std::vector<uint64_t> bytes_processed =
+      store_.histogramValues("tls_inspector.bytes_processed", false);
+  ASSERT_EQ(1, bytes_processed.size());
+  EXPECT_EQ(client_hello.size(), bytes_processed[0]);
+}
+
 // Test with the ClientHello spread over multiple socket reads.
 TEST_P(TlsInspectorTest, MultipleReads) {
   init();
@@ -226,6 +284,68 @@ TEST_P(TlsInspectorTest, MultipleReads) {
   EXPECT_EQ(1, cfg_->stats().tls_found_.value());
   EXPECT_EQ(1, cfg_->stats().sni_found_.value());
   EXPECT_EQ(1, cfg_->stats().alpn_found_.value());
+  const std::vector<uint64_t> bytes_processed =
+      store_.histogramValues("tls_inspector.bytes_processed", false);
+  ASSERT_EQ(1, bytes_processed.size());
+  EXPECT_EQ(client_hello.size(), bytes_processed[0]);
+}
+
+// Test with the TLCP ClientHello spread over multiple socket reads.
+TEST_P(TlsInspectorTest, TlcpMultipleReads) {
+  init();
+  const std::string servername("example.com");
+  std::vector<uint8_t> client_hello = Tls::Test::generateClientHello(
+      std::get<0>(GetParam()), std::get<1>(GetParam()), servername, "");
+  convertClientHelloToTlcp(client_hello);
+#ifdef WIN32
+  {
+    InSequence s;
+    EXPECT_CALL(os_sys_calls_, readv(_, _, _))
+        .WillOnce(Return(Api::SysCallSizeResult{ssize_t(-1), SOCKET_ERROR_AGAIN}));
+    for (size_t i = 0; i < client_hello.size(); i++) {
+      EXPECT_CALL(os_sys_calls_, readv(_, _, _))
+          .WillOnce(Invoke([&client_hello, i](os_fd_t fd, const iovec* iov,
+                                              int iovcnt) -> Api::SysCallSizeResult {
+            ASSERT(iov->iov_len >= client_hello.size());
+            memcpy(iov->iov_base, client_hello.data() + i, 1);
+            return Api::SysCallSizeResult{ssize_t(1), 0};
+          }))
+          .WillOnce(Return(Api::SysCallSizeResult{ssize_t(-1), SOCKET_ERROR_AGAIN}));
+    }
+  }
+#else
+  {
+    InSequence s;
+    EXPECT_CALL(os_sys_calls_, recv(42, _, _, MSG_PEEK))
+        .WillOnce(InvokeWithoutArgs([]() -> Api::SysCallSizeResult {
+          return Api::SysCallSizeResult{ssize_t(-1), SOCKET_ERROR_AGAIN};
+        }));
+    for (size_t i = 1; i <= client_hello.size(); i++) {
+      EXPECT_CALL(os_sys_calls_, recv(42, _, _, MSG_PEEK))
+          .WillOnce(Invoke([&client_hello, i](os_fd_t, void* buffer, size_t length,
+                                              int) -> Api::SysCallSizeResult {
+            ASSERT(length >= client_hello.size());
+            memcpy(buffer, client_hello.data(), client_hello.size());
+            return Api::SysCallSizeResult{ssize_t(i), 0};
+          }));
+    }
+  }
+#endif
+  bool got_continue = false;
+  EXPECT_CALL(socket_, setRequestedServerName(Eq(servername)));
+  EXPECT_CALL(socket_, setRequestedApplicationProtocols(_)).Times(0);
+  EXPECT_CALL(socket_, setDetectedTransportProtocol(absl::string_view("tls")));
+  EXPECT_CALL(socket_, detectedTransportProtocol()).Times(::testing::AnyNumber());
+  while (!got_continue) {
+    file_event_callback_(Event::FileReadyType::Read);
+    auto state = filter_->onData(*buffer_);
+    if (state == Network::FilterStatus::Continue) {
+      got_continue = true;
+    }
+  }
+  EXPECT_EQ(1, cfg_->stats().tls_found_.value());
+  EXPECT_EQ(1, cfg_->stats().sni_found_.value());
+  EXPECT_EQ(1, cfg_->stats().alpn_not_found_.value());
   const std::vector<uint64_t> bytes_processed =
       store_.histogramValues("tls_inspector.bytes_processed", false);
   ASSERT_EQ(1, bytes_processed.size());

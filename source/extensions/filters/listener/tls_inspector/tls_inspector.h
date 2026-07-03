@@ -88,6 +88,7 @@ public:
 
 private:
   ParseState parseClientHello(const void* data, size_t len, uint64_t bytes_already_processed);
+  ParseState parseTlcpClientHello(const void* data, size_t len, uint64_t bytes_already_processed);
   ParseState onRead();
   void onALPN(const unsigned char* data, unsigned int len);
   void onServername(absl::string_view name);

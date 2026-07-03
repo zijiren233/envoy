@@ -28,6 +28,12 @@ namespace ListenerFilters {
 namespace TlsInspector {
 namespace {
 
+constexpr uint8_t HandshakeContentType = 0x16;
+constexpr uint8_t ClientHelloHandshakeType = 0x01;
+constexpr uint16_t TlcpVersion = 0x0101;
+constexpr uint16_t ServerNameExtension = 0x0000;
+constexpr uint16_t AlpnExtension = 0x0010;
+
 uint64_t computeClientHelloSize(const BIO* bio, uint64_t prior_bytes_read,
                                 size_t original_bio_length) {
   const uint8_t* remaining_buffer;
@@ -37,6 +43,12 @@ uint64_t computeClientHelloSize(const BIO* bio, uint64_t prior_bytes_read,
   ASSERT(original_bio_length >= remaining_bytes);
   const size_t processed_bio_bytes = original_bio_length - remaining_bytes;
   return processed_bio_bytes + prior_bytes_read;
+}
+
+uint16_t readUint16(const uint8_t* data) { return (static_cast<uint16_t>(data[0]) << 8) | data[1]; }
+
+uint32_t readUint24(const uint8_t* data) {
+  return (static_cast<uint32_t>(data[0]) << 16) | (static_cast<uint32_t>(data[1]) << 8) | data[2];
 }
 
 } // namespace
@@ -148,9 +160,12 @@ Network::FilterStatus Filter::onData(Network::ListenerFilterBuffer& buffer) {
   // Because we're doing a MSG_PEEK, data we've seen before gets returned every time, so
   // skip over what we've already processed.
   if (static_cast<uint64_t>(raw_slice.len_) > read_) {
-    const uint8_t* data = static_cast<const uint8_t*>(raw_slice.mem_) + read_;
-    const size_t len = raw_slice.len_ - read_;
-    const uint64_t bytes_already_processed = read_;
+    const uint8_t* raw_data = static_cast<const uint8_t*>(raw_slice.mem_);
+    const bool tlcp_client_hello = raw_slice.len_ >= 3 && raw_data[0] == HandshakeContentType &&
+                                   readUint16(raw_data + 1) == TlcpVersion;
+    const uint8_t* data = tlcp_client_hello ? raw_data : raw_data + read_;
+    const size_t len = tlcp_client_hello ? raw_slice.len_ : raw_slice.len_ - read_;
+    const uint64_t bytes_already_processed = tlcp_client_hello ? 0 : read_;
     read_ = raw_slice.len_;
     ParseState parse_state = parseClientHello(data, len, bytes_already_processed);
     switch (parse_state) {
@@ -171,6 +186,11 @@ Network::FilterStatus Filter::onData(Network::ListenerFilterBuffer& buffer) {
 
 ParseState Filter::parseClientHello(const void* data, size_t len,
                                     uint64_t bytes_already_processed) {
+  const uint8_t* bytes = static_cast<const uint8_t*>(data);
+  if (len >= 3 && bytes[0] == HandshakeContentType && readUint16(bytes + 1) == TlcpVersion) {
+    return parseTlcpClientHello(data, len, bytes_already_processed);
+  }
+
   // Ownership remains here though we pass a reference to it in `SSL_set0_rbio()`.
   bssl::UniquePtr<BIO> bio(BIO_new_mem_buf(data, len));
 
@@ -224,6 +244,158 @@ ParseState Filter::parseClientHello(const void* data, size_t len,
   }
 
   return state;
+}
+
+ParseState Filter::parseTlcpClientHello(const void* data, size_t len,
+                                        uint64_t bytes_already_processed) {
+  const uint8_t* bytes = static_cast<const uint8_t*>(data);
+  if (len < 5) {
+    return ParseState::Continue;
+  }
+
+  if (bytes[0] != HandshakeContentType || readUint16(bytes + 1) != TlcpVersion) {
+    return ParseState::Error;
+  }
+
+  const uint16_t record_length = readUint16(bytes + 3);
+  const size_t record_size = 5 + static_cast<size_t>(record_length);
+  if (record_size + bytes_already_processed > maxConfigReadBytes()) {
+    config_->stats().client_hello_too_large_.inc();
+    config_->stats().bytes_processed_.recordValue(maxConfigReadBytes());
+    return ParseState::Error;
+  }
+  if (len < record_size) {
+    if (read_ == requested_read_bytes_) {
+      requested_read_bytes_ = std::min<uint32_t>(2 * requested_read_bytes_, maxConfigReadBytes());
+    }
+    return ParseState::Continue;
+  }
+
+  size_t pos = 5;
+  const size_t record_end = record_size;
+  if (record_length < 4 || bytes[pos] != ClientHelloHandshakeType) {
+    config_->stats().tls_not_found_.inc();
+    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
+    return ParseState::Done;
+  }
+
+  const uint32_t handshake_length = readUint24(bytes + pos + 1);
+  pos += 4;
+  if (pos + handshake_length > record_end || handshake_length < 38 ||
+      readUint16(bytes + pos) != TlcpVersion) {
+    config_->stats().tls_not_found_.inc();
+    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
+    return ParseState::Done;
+  }
+
+  pos += 2 + 32;
+  if (pos + 1 > record_end) {
+    config_->stats().tls_not_found_.inc();
+    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
+    return ParseState::Done;
+  }
+
+  const uint8_t session_id_length = bytes[pos++];
+  if (pos + session_id_length + 2 > record_end) {
+    config_->stats().tls_not_found_.inc();
+    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
+    return ParseState::Done;
+  }
+  pos += session_id_length;
+
+  const uint16_t cipher_suites_length = readUint16(bytes + pos);
+  pos += 2;
+  if (cipher_suites_length % 2 != 0 || pos + cipher_suites_length + 1 > record_end) {
+    config_->stats().tls_not_found_.inc();
+    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
+    return ParseState::Done;
+  }
+  pos += cipher_suites_length;
+
+  const uint8_t compression_methods_length = bytes[pos++];
+  if (pos + compression_methods_length > record_end) {
+    config_->stats().tls_not_found_.inc();
+    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
+    return ParseState::Done;
+  }
+  pos += compression_methods_length;
+
+  if (pos == record_end) {
+    config_->stats().sni_not_found_.inc();
+    config_->stats().alpn_not_found_.inc();
+    config_->stats().tls_found_.inc();
+    cb_->socket().setDetectedTransportProtocol("tls");
+    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
+    return ParseState::Done;
+  }
+
+  if (pos + 2 > record_end) {
+    config_->stats().tls_not_found_.inc();
+    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
+    return ParseState::Done;
+  }
+
+  const uint16_t extensions_length = readUint16(bytes + pos);
+  pos += 2;
+  const size_t extensions_end = pos + extensions_length;
+  if (extensions_end > record_end) {
+    config_->stats().tls_not_found_.inc();
+    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
+    return ParseState::Done;
+  }
+
+  bool sni_found = false;
+  bool alpn_found = false;
+  while (pos + 4 <= extensions_end) {
+    const uint16_t extension_type = readUint16(bytes + pos);
+    const uint16_t extension_length = readUint16(bytes + pos + 2);
+    pos += 4;
+    if (pos + extension_length > extensions_end) {
+      config_->stats().tls_not_found_.inc();
+      config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
+      return ParseState::Done;
+    }
+
+    const uint8_t* extension_data = bytes + pos;
+    if (extension_type == ServerNameExtension && extension_length >= 5) {
+      size_t sni_pos = 2;
+      const uint16_t server_name_list_length = readUint16(extension_data);
+      const size_t server_name_list_end = 2 + static_cast<size_t>(server_name_list_length);
+      while (sni_pos + 3 <= extension_length && sni_pos + 3 <= server_name_list_end) {
+        const uint8_t name_type = extension_data[sni_pos++];
+        const uint16_t name_length = readUint16(extension_data + sni_pos);
+        sni_pos += 2;
+        if (sni_pos + name_length > extension_length ||
+            sni_pos + name_length > server_name_list_end) {
+          break;
+        }
+        if (name_type == TLSEXT_NAMETYPE_host_name && name_length > 0) {
+          onServername(absl::string_view(reinterpret_cast<const char*>(extension_data + sni_pos),
+                                         name_length));
+          sni_found = true;
+          break;
+        }
+        sni_pos += name_length;
+      }
+    } else if (extension_type == AlpnExtension) {
+      onALPN(extension_data, extension_length);
+      alpn_found = alpn_found_;
+    }
+    pos += extension_length;
+  }
+
+  if (!sni_found) {
+    config_->stats().sni_not_found_.inc();
+  }
+  config_->stats().tls_found_.inc();
+  if (alpn_found) {
+    config_->stats().alpn_found_.inc();
+  } else {
+    config_->stats().alpn_not_found_.inc();
+  }
+  cb_->socket().setDetectedTransportProtocol("tls");
+  config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
+  return ParseState::Done;
 }
 
 // Google GREASE values (https://datatracker.ietf.org/doc/html/rfc8701)
