@@ -41,6 +41,34 @@ void convertClientHelloToTlcp(std::vector<uint8_t>& client_hello) {
   client_hello[10] = 0x01;
 }
 
+uint16_t readUint16ForTest(const std::vector<uint8_t>& bytes, size_t pos) {
+  return (static_cast<uint16_t>(bytes[pos]) << 8) | bytes[pos + 1];
+}
+
+std::vector<uint8_t> fragmentTlcpClientHello(const std::vector<uint8_t>& client_hello,
+                                             size_t first_record_payload_size) {
+  const size_t record_payload_size = readUint16ForTest(client_hello, 3);
+  std::vector<uint8_t> fragmented;
+  auto append_record = [&client_hello, &fragmented](size_t payload_pos, size_t payload_size) {
+    fragmented.push_back(0x16);
+    fragmented.push_back(0x01);
+    fragmented.push_back(0x01);
+    fragmented.push_back(static_cast<uint8_t>(payload_size >> 8));
+    fragmented.push_back(static_cast<uint8_t>(payload_size));
+    fragmented.insert(fragmented.end(), client_hello.begin() + payload_pos,
+                      client_hello.begin() + payload_pos + payload_size);
+  };
+
+  append_record(5, first_record_payload_size);
+  append_record(5 + first_record_payload_size, record_payload_size - first_record_payload_size);
+  return fragmented;
+}
+
+std::vector<uint8_t> firstTlcpRecord(const std::vector<uint8_t>& client_hello) {
+  return std::vector<uint8_t>(client_hello.begin(),
+                              client_hello.begin() + 5 + readUint16ForTest(client_hello, 3));
+}
+
 class TlsInspectorTest : public testing::TestWithParam<std::tuple<uint16_t, uint16_t>> {
 public:
   TlsInspectorTest()
@@ -201,6 +229,74 @@ TEST_P(TlsInspectorTest, TlcpSniRegistered) {
   EXPECT_EQ(client_hello.size(), bytes_processed[0]);
 }
 
+TEST_P(TlsInspectorTest, TlcpFragmentedClientHelloAcrossRecords) {
+  init();
+  const std::string servername("example.com");
+  std::vector<uint8_t> client_hello = Tls::Test::generateClientHello(
+      std::get<0>(GetParam()), std::get<1>(GetParam()), servername, "");
+  convertClientHelloToTlcp(client_hello);
+  const size_t first_record_payload_size = 14;
+  ASSERT_LT(first_record_payload_size, static_cast<size_t>(readUint16ForTest(client_hello, 3)));
+  std::vector<uint8_t> fragmented_client_hello =
+      fragmentTlcpClientHello(client_hello, first_record_payload_size);
+  std::vector<uint8_t> first_record = firstTlcpRecord(fragmented_client_hello);
+
+#ifdef WIN32
+  {
+    InSequence s;
+    EXPECT_CALL(os_sys_calls_, readv(_, _, _))
+        .WillOnce(Invoke([&first_record](os_fd_t, const iovec* iov, int) -> Api::SysCallSizeResult {
+          const size_t amount_to_copy = std::min(iov->iov_len, first_record.size());
+          memcpy(iov->iov_base, first_record.data(), amount_to_copy);
+          return Api::SysCallSizeResult{ssize_t(amount_to_copy), 0};
+        }))
+        .WillOnce(Return(Api::SysCallSizeResult{ssize_t(-1), SOCKET_ERROR_AGAIN}));
+    EXPECT_CALL(os_sys_calls_, readv(_, _, _))
+        .WillOnce(Invoke(
+            [&fragmented_client_hello](os_fd_t, const iovec* iov, int) -> Api::SysCallSizeResult {
+              const size_t amount_to_copy = std::min(iov->iov_len, fragmented_client_hello.size());
+              memcpy(iov->iov_base, fragmented_client_hello.data(), amount_to_copy);
+              return Api::SysCallSizeResult{ssize_t(amount_to_copy), 0};
+            }))
+        .WillOnce(Return(Api::SysCallSizeResult{ssize_t(-1), SOCKET_ERROR_AGAIN}));
+  }
+#else
+  EXPECT_CALL(os_sys_calls_, recv(42, _, _, MSG_PEEK))
+      .WillOnce(Invoke(
+          [&first_record](os_fd_t, void* buffer, size_t length, int) -> Api::SysCallSizeResult {
+            const size_t amount_to_copy = std::min(length, first_record.size());
+            memcpy(buffer, first_record.data(), amount_to_copy);
+            return Api::SysCallSizeResult{ssize_t(amount_to_copy), 0};
+          }))
+      .WillOnce(Invoke([&fragmented_client_hello](os_fd_t, void* buffer, size_t length,
+                                                  int) -> Api::SysCallSizeResult {
+        const size_t amount_to_copy = std::min(length, fragmented_client_hello.size());
+        memcpy(buffer, fragmented_client_hello.data(), amount_to_copy);
+        return Api::SysCallSizeResult{ssize_t(amount_to_copy), 0};
+      }));
+#endif
+  EXPECT_CALL(socket_, setRequestedServerName(Eq(servername)));
+  EXPECT_CALL(socket_, setRequestedApplicationProtocols(_)).Times(0);
+  EXPECT_CALL(socket_, setDetectedTransportProtocol(absl::string_view("tls")));
+  EXPECT_CALL(socket_, detectedTransportProtocol()).Times(::testing::AnyNumber());
+  file_event_callback_(Event::FileReadyType::Read);
+  auto state = filter_->onData(*buffer_);
+  EXPECT_EQ(Network::FilterStatus::StopIteration, state);
+  EXPECT_EQ(0, cfg_->stats().tls_not_found_.value());
+
+  file_event_callback_(Event::FileReadyType::Read);
+  state = filter_->onData(*buffer_);
+
+  EXPECT_EQ(Network::FilterStatus::Continue, state);
+  EXPECT_EQ(1, cfg_->stats().tls_found_.value());
+  EXPECT_EQ(1, cfg_->stats().sni_found_.value());
+  EXPECT_EQ(1, cfg_->stats().alpn_not_found_.value());
+  const std::vector<uint64_t> bytes_processed =
+      store_.histogramValues("tls_inspector.bytes_processed", false);
+  ASSERT_EQ(1, bytes_processed.size());
+  EXPECT_EQ(fragmented_client_hello.size(), bytes_processed[0]);
+}
+
 // Test that a TLCP ClientHello with an ALPN value causes the correct protocol notification.
 TEST_P(TlsInspectorTest, TlcpAlpnRegistered) {
   init();
@@ -225,6 +321,31 @@ TEST_P(TlsInspectorTest, TlcpAlpnRegistered) {
       store_.histogramValues("tls_inspector.bytes_processed", false);
   ASSERT_EQ(1, bytes_processed.size());
   EXPECT_EQ(client_hello.size(), bytes_processed[0]);
+}
+
+TEST_P(TlsInspectorTest, TlcpShortInitialReadBufferRequestsMoreData) {
+  envoy::extensions::filters::listener::tls_inspector::v3::TlsInspector proto_config;
+  const uint32_t initial_buffer_size = 4;
+  proto_config.mutable_initial_read_buffer_size()->set_value(initial_buffer_size);
+  cfg_ = std::make_shared<Config>(*store_.rootScope(), proto_config);
+  init();
+
+  std::vector<uint8_t> client_hello = Tls::Test::generateClientHello(
+      std::get<0>(GetParam()), std::get<1>(GetParam()), "example.com", "");
+  convertClientHelloToTlcp(client_hello);
+  client_hello.resize(initial_buffer_size);
+
+  mockSysCallForPeek(client_hello);
+  EXPECT_CALL(socket_, setRequestedServerName(_)).Times(0);
+  EXPECT_CALL(socket_, setRequestedApplicationProtocols(_)).Times(0);
+  EXPECT_CALL(socket_, setDetectedTransportProtocol(_)).Times(0);
+  EXPECT_CALL(socket_, detectedTransportProtocol()).Times(::testing::AnyNumber());
+  file_event_callback_(Event::FileReadyType::Read);
+  auto state = filter_->onData(*buffer_);
+
+  EXPECT_EQ(Network::FilterStatus::StopIteration, state);
+  EXPECT_EQ(2 * initial_buffer_size, filter_->maxReadBytes());
+  ASSERT_FALSE(store_.histogramRecordedValues("tls_inspector.bytes_processed"));
 }
 
 // Test with the ClientHello spread over multiple socket reads.

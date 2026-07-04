@@ -249,74 +249,117 @@ ParseState Filter::parseClientHello(const void* data, size_t len,
 ParseState Filter::parseTlcpClientHello(const void* data, size_t len,
                                         uint64_t bytes_already_processed) {
   const uint8_t* bytes = static_cast<const uint8_t*>(data);
-  if (len < 5) {
-    return ParseState::Continue;
-  }
-
-  if (bytes[0] != HandshakeContentType || readUint16(bytes + 1) != TlcpVersion) {
-    return ParseState::Error;
-  }
-
-  const uint16_t record_length = readUint16(bytes + 3);
-  const size_t record_size = 5 + static_cast<size_t>(record_length);
-  if (record_size + bytes_already_processed > maxConfigReadBytes()) {
+  auto client_hello_too_large = [this]() {
     config_->stats().client_hello_too_large_.inc();
     config_->stats().bytes_processed_.recordValue(maxConfigReadBytes());
     return ParseState::Error;
-  }
-  if (len < record_size) {
+  };
+  auto request_more_data = [this, &client_hello_too_large]() {
+    if (read_ == maxConfigReadBytes()) {
+      return client_hello_too_large();
+    }
     if (read_ == requested_read_bytes_) {
       requested_read_bytes_ = std::min<uint32_t>(2 * requested_read_bytes_, maxConfigReadBytes());
     }
     return ParseState::Continue;
+  };
+  auto tls_not_found = [this, bytes_already_processed](uint64_t processed_bytes) {
+    config_->stats().tls_not_found_.inc();
+    config_->stats().bytes_processed_.recordValue(processed_bytes + bytes_already_processed);
+    return ParseState::Done;
+  };
+
+  if (len < 5) {
+    return request_more_data();
   }
 
-  size_t pos = 5;
-  const size_t record_end = record_size;
-  if (record_length < 4 || bytes[pos] != ClientHelloHandshakeType) {
-    config_->stats().tls_not_found_.inc();
-    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
-    return ParseState::Done;
+  auto record_is_tlcp_handshake = [](const uint8_t* record) {
+    return record[0] == HandshakeContentType && readUint16(record + 1) == TlcpVersion;
+  };
+
+  if (!record_is_tlcp_handshake(bytes)) {
+    return ParseState::Error;
   }
 
-  const uint32_t handshake_length = readUint24(bytes + pos + 1);
-  pos += 4;
-  if (pos + handshake_length > record_end || handshake_length < 38 ||
-      readUint16(bytes + pos) != TlcpVersion) {
-    config_->stats().tls_not_found_.inc();
-    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
-    return ParseState::Done;
+  std::vector<uint8_t> handshake_message;
+  uint32_t handshake_length = 0;
+  bool handshake_header_found = false;
+  size_t record_pos = 0;
+  size_t consumed_record_bytes = 0;
+  while (true) {
+    if (len - record_pos < 5) {
+      return request_more_data();
+    }
+    const uint8_t* record = bytes + record_pos;
+    if (!record_is_tlcp_handshake(record)) {
+      return tls_not_found(record_pos);
+    }
+
+    const uint16_t record_length = readUint16(record + 3);
+    const size_t record_size = 5 + static_cast<size_t>(record_length);
+    if (record_pos + record_size + bytes_already_processed > maxConfigReadBytes()) {
+      return client_hello_too_large();
+    }
+    if (len - record_pos < record_size) {
+      return request_more_data();
+    }
+
+    const uint8_t* payload = record + 5;
+    if (handshake_message.empty() && record_length > 0 && payload[0] != ClientHelloHandshakeType) {
+      return tls_not_found(record_pos + record_size);
+    }
+    handshake_message.insert(handshake_message.end(), payload, payload + record_length);
+
+    if (!handshake_header_found && handshake_message.size() >= 4) {
+      if (handshake_message[0] != ClientHelloHandshakeType) {
+        return tls_not_found(record_pos + record_size);
+      }
+      handshake_length = readUint24(handshake_message.data() + 1);
+      handshake_header_found = true;
+      if (4 + static_cast<size_t>(handshake_length) + bytes_already_processed >
+          maxConfigReadBytes()) {
+        return client_hello_too_large();
+      }
+    }
+
+    consumed_record_bytes = record_pos + record_size;
+    if (handshake_header_found &&
+        handshake_message.size() >= 4 + static_cast<size_t>(handshake_length)) {
+      handshake_message.resize(4 + static_cast<size_t>(handshake_length));
+      break;
+    }
+
+    record_pos += record_size;
+  }
+
+  const uint8_t* client_hello_bytes = handshake_message.data() + 4;
+  const size_t record_end = handshake_length;
+  size_t pos = 0;
+  if (handshake_length < 38 || readUint16(client_hello_bytes + pos) != TlcpVersion) {
+    return tls_not_found(consumed_record_bytes);
   }
 
   pos += 2 + 32;
   if (pos + 1 > record_end) {
-    config_->stats().tls_not_found_.inc();
-    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
-    return ParseState::Done;
+    return tls_not_found(consumed_record_bytes);
   }
 
-  const uint8_t session_id_length = bytes[pos++];
+  const uint8_t session_id_length = client_hello_bytes[pos++];
   if (pos + session_id_length + 2 > record_end) {
-    config_->stats().tls_not_found_.inc();
-    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
-    return ParseState::Done;
+    return tls_not_found(consumed_record_bytes);
   }
   pos += session_id_length;
 
-  const uint16_t cipher_suites_length = readUint16(bytes + pos);
+  const uint16_t cipher_suites_length = readUint16(client_hello_bytes + pos);
   pos += 2;
   if (cipher_suites_length % 2 != 0 || pos + cipher_suites_length + 1 > record_end) {
-    config_->stats().tls_not_found_.inc();
-    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
-    return ParseState::Done;
+    return tls_not_found(consumed_record_bytes);
   }
   pos += cipher_suites_length;
 
-  const uint8_t compression_methods_length = bytes[pos++];
+  const uint8_t compression_methods_length = client_hello_bytes[pos++];
   if (pos + compression_methods_length > record_end) {
-    config_->stats().tls_not_found_.inc();
-    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
-    return ParseState::Done;
+    return tls_not_found(consumed_record_bytes);
   }
   pos += compression_methods_length;
 
@@ -325,38 +368,32 @@ ParseState Filter::parseTlcpClientHello(const void* data, size_t len,
     config_->stats().alpn_not_found_.inc();
     config_->stats().tls_found_.inc();
     cb_->socket().setDetectedTransportProtocol("tls");
-    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
+    config_->stats().bytes_processed_.recordValue(consumed_record_bytes + bytes_already_processed);
     return ParseState::Done;
   }
 
   if (pos + 2 > record_end) {
-    config_->stats().tls_not_found_.inc();
-    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
-    return ParseState::Done;
+    return tls_not_found(consumed_record_bytes);
   }
 
-  const uint16_t extensions_length = readUint16(bytes + pos);
+  const uint16_t extensions_length = readUint16(client_hello_bytes + pos);
   pos += 2;
   const size_t extensions_end = pos + extensions_length;
   if (extensions_end > record_end) {
-    config_->stats().tls_not_found_.inc();
-    config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
-    return ParseState::Done;
+    return tls_not_found(consumed_record_bytes);
   }
 
   bool sni_found = false;
   bool alpn_found = false;
   while (pos + 4 <= extensions_end) {
-    const uint16_t extension_type = readUint16(bytes + pos);
-    const uint16_t extension_length = readUint16(bytes + pos + 2);
+    const uint16_t extension_type = readUint16(client_hello_bytes + pos);
+    const uint16_t extension_length = readUint16(client_hello_bytes + pos + 2);
     pos += 4;
     if (pos + extension_length > extensions_end) {
-      config_->stats().tls_not_found_.inc();
-      config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
-      return ParseState::Done;
+      return tls_not_found(consumed_record_bytes);
     }
 
-    const uint8_t* extension_data = bytes + pos;
+    const uint8_t* extension_data = client_hello_bytes + pos;
     if (extension_type == ServerNameExtension && extension_length >= 5) {
       size_t sni_pos = 2;
       const uint16_t server_name_list_length = readUint16(extension_data);
@@ -394,7 +431,7 @@ ParseState Filter::parseTlcpClientHello(const void* data, size_t len,
     config_->stats().alpn_not_found_.inc();
   }
   cb_->socket().setDetectedTransportProtocol("tls");
-  config_->stats().bytes_processed_.recordValue(record_size + bytes_already_processed);
+  config_->stats().bytes_processed_.recordValue(consumed_record_bytes + bytes_already_processed);
   return ParseState::Done;
 }
 
